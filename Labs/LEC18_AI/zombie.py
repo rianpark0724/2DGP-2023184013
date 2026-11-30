@@ -5,6 +5,8 @@ from pico2d import load_image, load_font, draw_rectangle, get_canvas_width, get_
 
 import game_framework
 import game_world
+import common
+import py_trees
 
 # 좀비 달리기 속력: km/h -> 픽셀/초
 PIXEL_PER_METER = (10.0 / 0.3)  # 10 pixel 30 cm
@@ -19,12 +21,102 @@ ACTION_PER_TIME = 1.0 / TIME_PER_ACTION
 FRAMES_PER_ACTION = 10
 
 ANIMATION_NAMES = ['Walk', 'Idle']
+BOY_NEARBY_DISTANCE = 200
+
+
+def move_towards(zombie, target):
+    tx, ty = target
+    dx, dy = tx - zombie.x, ty - zombie.y
+    distance = math.hypot(dx, dy)
+
+    if distance == 0:
+        zombie.state = 'Idle'
+        return py_trees.common.Status.SUCCESS
+
+    travel = min(zombie.speed * game_framework.frame_time, distance)
+    zombie.dir = math.atan2(dy, dx)
+    zombie.x += dx / distance * travel
+    zombie.y += dy / distance * travel
+    zombie.state = 'Walk' if travel < distance else 'Idle'
+    return (
+        py_trees.common.Status.RUNNING
+        if travel < distance
+        else py_trees.common.Status.SUCCESS
+    )
+
+
+class SetPatrolLocation(py_trees.behaviour.Behaviour):
+    def __init__(self, zombie, blackboard):
+        super().__init__(name='Set patrol location')
+        self.zombie = zombie
+        self.blackboard = blackboard
+
+    def update(self):
+        self.blackboard.target = self.zombie.patrol_locations[self.zombie.patrol_index]
+        return py_trees.common.Status.SUCCESS
+
+
+class MoveToPatrolLocation(py_trees.behaviour.Behaviour):
+    def __init__(self, zombie, blackboard_namespace):
+        super().__init__(name='Move to patrol location')
+        self.zombie = zombie
+        self.blackboard = py_trees.blackboard.Client(
+            name='MoveToPatrolLocation',
+            namespace=blackboard_namespace,
+        )
+        self.blackboard.register_key(
+            key='target',
+            access=py_trees.common.Access.READ,
+        )
+
+    def update(self):
+        status = move_towards(self.zombie, self.blackboard.target)
+        if status == py_trees.common.Status.SUCCESS:
+            self.zombie.patrol_index = (
+                self.zombie.patrol_index + 1
+            ) % len(self.zombie.patrol_locations)
+        return status
+
+
+class BoyNearby(py_trees.behaviour.Behaviour):
+    def __init__(self, zombie):
+        super().__init__(name='BoyNearby')
+        self.zombie = zombie
+
+    def update(self):
+        boy = common.boy
+        if boy is None:
+            return py_trees.common.Status.FAILURE
+
+        distance = math.hypot(boy.x - self.zombie.x, boy.y - self.zombie.y)
+        if distance <= BOY_NEARBY_DISTANCE:
+            return py_trees.common.Status.SUCCESS
+        return py_trees.common.Status.FAILURE
+
+
+class MoveToBoy(py_trees.behaviour.Behaviour):
+    def __init__(self, zombie, blackboard):
+        super().__init__(name='MoveToBoy')
+        self.zombie = zombie
+        self.blackboard = blackboard
+
+    def update(self):
+        boy = common.boy
+        if boy is None:
+            self.zombie.state = 'Idle'
+            return py_trees.common.Status.FAILURE
+
+        target = (boy.x, boy.y)
+        self.blackboard.target = target
+        return move_towards(self.zombie, target)
 
 
 class Zombie:
     images = None
     font = None
+    blackboard_font = None
     marker_image = None
+    blackboard_image = None
 
     def load_images(self):
         if Zombie.images is None:
@@ -33,24 +125,67 @@ class Zombie:
                 for name in ANIMATION_NAMES
             }
             Zombie.font = load_font('ENCR10B.TTF', 40)
+            Zombie.blackboard_font = load_font('ENCR10B.TTF', 24)
             Zombie.marker_image = load_image('hand_arrow.png')
+            Zombie.blackboard_image = load_image('blackboard.png')
 
     def __init__(self, x=None, y=None):
         self.load_images()
         self.x = x if x is not None else random.randint(100, get_canvas_width() - 100)
         self.y = y if y is not None else random.randint(100, get_canvas_height() - 100)
         self.dir = 0.0  # 이동 방향 (라디안)
-        self.speed = 0.0
+        self.speed = RUN_SPEED_PPS
         self.frame = random.randint(0, 9)
         self.state = 'Idle'
         self.ball_count = 0  # 주운 공의 개수
+        self.patrol_locations = [
+            (43, 274),
+            (1118, 274),
+            (1050, 494),
+            (575, 804),
+            (235, 991),
+            (575, 804),
+            (1050, 494),
+            (1118, 274),
+        ]
+        self.patrol_index = 0
 
-        self.tx, self.ty = 1000, 1000  # 목표 위치
+        blackboard_namespace = f'zombie_{id(self)}'
+        self.blackboard = py_trees.blackboard.Client(
+            name='Zombie',
+            namespace=blackboard_namespace,
+        )
+        self.blackboard.register_key(
+            key='target',
+            access=py_trees.common.Access.WRITE,
+        )
+        trace_boy = py_trees.composites.Sequence(
+            name='TraceBoy',
+            memory=False,
+            children=[
+                BoyNearby(self),
+                MoveToBoy(self, self.blackboard),
+            ],
+        )
+        patrol = py_trees.composites.Sequence(
+            name='Patrol',
+            memory=True,
+            children=[
+                SetPatrolLocation(self, self.blackboard),
+                MoveToPatrolLocation(self, blackboard_namespace),
+            ],
+        )
+        root = py_trees.composites.Selector(
+            name='Zombie behavior',
+            memory=False,
+            children=[trace_boy, patrol],
+        )
+        self.behavior_tree = py_trees.trees.BehaviourTree(root)
 
     def update(self):
         dt = game_framework.frame_time
         self.frame = (self.frame + FRAMES_PER_ACTION * ACTION_PER_TIME * dt) % FRAMES_PER_ACTION
-        # 여기를 채우시오.
+        self.behavior_tree.tick()
 
     def draw(self):
         image = Zombie.images[self.state][int(self.frame)]
@@ -59,8 +194,19 @@ class Zombie:
         else:
             image.draw(self.x, self.y, 100, 100)
         Zombie.font.draw(self.x - 10, self.y + 60, f'{self.ball_count}', (0, 0, 255))
-        Zombie.marker_image.draw(self.tx + 25, self.ty - 25)  # 목표 위치 표시
+        Zombie.marker_image.draw(*self.blackboard.target)
         draw_rectangle(*self.get_bb())
+        Zombie.blackboard_image.draw(
+            180,
+            get_canvas_height() - 85,
+        )
+        tx, ty = self.blackboard.target
+        Zombie.blackboard_font.draw(
+            35,
+            get_canvas_height() - 65,
+            f'Target: ({tx}, {ty})',
+            (255, 255, 255),
+        )
 
     # 바운딩 박스: (left, bottom, right, top)
     def get_bb(self):
